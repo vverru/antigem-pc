@@ -1,0 +1,14 @@
+{
+  "appId": "ai.antigem.pc",
+  "productName": "AntiGem PC",
+  "directories": {
+    "output": "release"
+  },
+  "win": {
+    "target": ["nsis", "portable"]
+  },
+  "files": [
+    "dist/**/*",
+    "dist-electron/**/*"
+  ]
+}
