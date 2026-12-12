@@ -26,6 +26,36 @@ declare global {
   }
 }
 
+type ProviderId = 'gemini' | 'claude' | 'openai' | 'opencode';
+
+interface ProviderConfig {
+  label: string;
+  models: string[];
+  defaultBaseUrl?: string;
+}
+
+const PROVIDERS: Record<ProviderId, ProviderConfig> = {
+  gemini: {
+    label: 'Gemini / Antigravity',
+    models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+  },
+  claude: {
+    label: 'Claude / Claude Code',
+    models: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-20250219', 'claude-3-5-haiku-20241022'],
+    defaultBaseUrl: 'https://api.anthropic.com/v1',
+  },
+  openai: {
+    label: 'OpenAI / Codex',
+    models: ['gpt-4o', 'o3-mini', 'codex-mini-latest'],
+    defaultBaseUrl: 'https://api.openai.com/v1',
+  },
+  opencode: {
+    label: 'OpenCode / Custom (DeepSeek, Ollama, OpenRouter)',
+    models: ['deepseek-chat', 'deepseek-reasoner', 'qwen2.5-coder:latest'],
+    defaultBaseUrl: 'https://api.deepseek.com/v1',
+  },
+};
+
 interface Message {
   role: 'user' | 'assistant' | 'system' | 'tool';
   text: string;
@@ -87,8 +117,20 @@ const agentTools: FunctionDeclaration[] = [
 ];
 
 export default function App() {
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem('gemini_api_key') || '');
-  const [model, setModel] = useState('gemini-2.5-flash');
+  const [provider, setProvider] = useState<ProviderId>(
+    () => (localStorage.getItem('antigem_provider') as ProviderId) || 'gemini'
+  );
+  const [model, setModel] = useState<string>(
+    () => localStorage.getItem('antigem_model') || PROVIDERS.gemini.models[0]
+  );
+  const [apiKeys, setApiKeys] = useState<Record<string, string>>(() => {
+    const saved = localStorage.getItem('antigem_api_keys');
+    return saved ? JSON.parse(saved) : {};
+  });
+  const [baseUrl, setBaseUrl] = useState<string>(
+    () => localStorage.getItem('antigem_base_url') || PROVIDERS.opencode.defaultBaseUrl || ''
+  );
+
   const [workspace, setWorkspace] = useState<string>('');
   const [chats, setChats] = useState<ChatSession[]>(() => {
     const saved = localStorage.getItem('antigem_chats');
@@ -100,7 +142,7 @@ export default function App() {
         messages: [
           {
             role: 'system',
-            text: 'AntiGem PC ready. Set your Gemini API Key in Settings and open a workspace folder.',
+            text: 'AntiGem PC ready. Choose your provider (Gemini, Claude, Codex, OpenCode) in Settings.',
           },
         ],
       },
@@ -116,6 +158,7 @@ export default function App() {
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   const activeChat = chats.find((c) => c.id === activeChatId) || chats[0];
+  const currentApiKey = apiKeys[provider] || '';
 
   useEffect(() => {
     localStorage.setItem('antigem_chats', JSON.stringify(chats));
@@ -124,6 +167,29 @@ export default function App() {
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeChat?.messages]);
+
+  const handleProviderChange = (next: ProviderId) => {
+    setProvider(next);
+    localStorage.setItem('antigem_provider', next);
+    const defaultModel = PROVIDERS[next].models[0];
+    setModel(defaultModel);
+    localStorage.setItem('antigem_model', defaultModel);
+    if (PROVIDERS[next].defaultBaseUrl) {
+      setBaseUrl(PROVIDERS[next].defaultBaseUrl!);
+      localStorage.setItem('antigem_base_url', PROVIDERS[next].defaultBaseUrl!);
+    }
+  };
+
+  const handleModelChange = (next: string) => {
+    setModel(next);
+    localStorage.setItem('antigem_model', next);
+  };
+
+  const saveApiKey = (val: string) => {
+    const updated = { ...apiKeys, [provider]: val };
+    setApiKeys(updated);
+    localStorage.setItem('antigem_api_keys', JSON.stringify(updated));
+  };
 
   const updateActiveMessages = (updater: (prev: Message[]) => Message[]) => {
     setChats((prev) =>
@@ -153,11 +219,6 @@ export default function App() {
     });
   };
 
-  const saveApiKey = (val: string) => {
-    setApiKey(val);
-    localStorage.setItem('gemini_api_key', val);
-  };
-
   const handleSelectWorkspace = async () => {
     const dir = await window.antigem.selectFolder();
     if (dir) setWorkspace(dir);
@@ -175,29 +236,20 @@ export default function App() {
   };
 
   const executeToolCall = async (name: string, args: Record<string, any>) => {
-    if (name === 'run_command') {
-      const res = await window.antigem.exec(args.command, workspace || undefined);
-      return res;
-    }
-    if (name === 'read_file') {
-      const content = await window.antigem.readFile(args.path);
-      return { content };
-    }
+    if (name === 'run_command') return window.antigem.exec(args.command, workspace || undefined);
+    if (name === 'read_file') return { content: await window.antigem.readFile(args.path) };
     if (name === 'write_file') {
       await window.antigem.writeFile(args.path, args.content);
       return { ok: true, path: args.path };
     }
-    if (name === 'list_dir') {
-      const entries = await window.antigem.listDir(args.path || workspace || '.');
-      return { entries };
-    }
+    if (name === 'list_dir') return { entries: await window.antigem.listDir(args.path || workspace || '.') };
     return { error: `Unknown tool: ${name}` };
   };
 
   const sendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!input.trim() || loading) return;
-    if (!apiKey) {
+    if (!currentApiKey && provider !== 'opencode') {
       setShowSettings(true);
       return;
     }
@@ -207,50 +259,86 @@ export default function App() {
     updateActiveMessages((prev) => [...prev, { role: 'user', text: userText }]);
     setLoading(true);
 
+    const sysPrompt = `You are AntiGem PC, an AI coding and terminal agent running on ${window.antigem.platform}. Current workspace: ${workspace || 'none'}.`;
+
     try {
-      const ai = new GoogleGenAI({ apiKey });
-      const contents: any[] = [{ role: 'user', parts: [{ text: userText }] }];
+      if (provider === 'gemini') {
+        const ai = new GoogleGenAI({ apiKey: currentApiKey });
+        const contents: any[] = [{ role: 'user', parts: [{ text: userText }] }];
 
-      for (let step = 0; step < 8; step++) {
-        const response = await ai.models.generateContent({
-          model,
-          contents,
-          config: {
-            systemInstruction: `You are AntiGem PC, an AI coding and terminal agent running on ${window.antigem.platform}. Current workspace: ${workspace || 'none'}. Use tools to inspect files or run commands when needed.`,
-            tools: [{ functionDeclarations: agentTools }],
-          },
-        });
+        for (let step = 0; step < 8; step++) {
+          const response = await ai.models.generateContent({
+            model,
+            contents,
+            config: {
+              systemInstruction: sysPrompt,
+              tools: [{ functionDeclarations: agentTools }],
+            },
+          });
 
-        const calls = response.functionCalls;
-        if (calls && calls.length > 0) {
-          contents.push(response.candidates?.[0]?.content);
-          const toolResponses: any[] = [];
-
-          for (const call of calls) {
-            const toolName = call.name || 'unknown';
-            const args = (call.args || {}) as Record<string, any>;
-            updateActiveMessages((prev) => [
-              ...prev,
-              { role: 'tool', toolName, text: JSON.stringify(args) },
-            ]);
-            const result = await executeToolCall(toolName, args);
-            toolResponses.push({
-              functionResponse: {
-                name: toolName,
-                response: result,
-              },
-            });
+          const calls = response.functionCalls;
+          if (calls && calls.length > 0) {
+            contents.push(response.candidates?.[0]?.content);
+            const toolResponses: any[] = [];
+            for (const call of calls) {
+              const toolName = call.name || 'unknown';
+              const args = (call.args || {}) as Record<string, any>;
+              updateActiveMessages((prev) => [
+                ...prev,
+                { role: 'tool', toolName, text: JSON.stringify(args) },
+              ]);
+              const result = await executeToolCall(toolName, args);
+              toolResponses.push({ functionResponse: { name: toolName, response: result } });
+            }
+            contents.push({ role: 'user', parts: toolResponses });
+            continue;
           }
 
-          contents.push({ role: 'user', parts: toolResponses });
-          continue;
+          updateActiveMessages((prev) => [
+            ...prev,
+            { role: 'assistant', text: response.text || '(No response)' },
+          ]);
+          break;
         }
-
-        updateActiveMessages((prev) => [
-          ...prev,
-          { role: 'assistant', text: response.text || '(No response)' },
-        ]);
-        break;
+      } else if (provider === 'claude') {
+        const res = await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': currentApiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: 4096,
+            system: sysPrompt,
+            messages: [{ role: 'user', content: userText }],
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error?.message || res.statusText);
+        const text = data.content?.map((c: any) => c.text).join('\n') || '(No response)';
+        updateActiveMessages((prev) => [...prev, { role: 'assistant', text }]);
+      } else {
+        const endpoint = `${(baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '')}/chat/completions`;
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(currentApiKey ? { Authorization: `Bearer ${currentApiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: 'system', content: sysPrompt },
+              { role: 'user', content: userText },
+            ],
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error?.message || res.statusText);
+        const text = data.choices?.[0]?.message?.content || '(No response)';
+        updateActiveMessages((prev) => [...prev, { role: 'assistant', text }]);
       }
     } catch (err: any) {
       updateActiveMessages((prev) => [
@@ -309,7 +397,7 @@ export default function App() {
 
           <button className="side-btn" onClick={() => setShowSettings((v) => !v)}>
             <Settings size={16} />
-            <span>Settings</span>
+            <span>Settings ({PROVIDERS[provider].label.split(' ')[0]})</span>
           </button>
         </div>
       </aside>
@@ -318,21 +406,47 @@ export default function App() {
         {showSettings && (
           <div className="settings-bar">
             <label>
-              Gemini API Key:
-              <input
-                type="password"
-                value={apiKey}
-                onChange={(e) => saveApiKey(e.target.value)}
-                placeholder="AIza..."
-              />
+              Provider:
+              <select value={provider} onChange={(e) => handleProviderChange(e.target.value as ProviderId)}>
+                {(Object.keys(PROVIDERS) as ProviderId[]).map((p) => (
+                  <option key={p} value={p}>
+                    {PROVIDERS[p].label}
+                  </option>
+                ))}
+              </select>
             </label>
             <label>
               Model:
-              <select value={model} onChange={(e) => setModel(e.target.value)}>
-                <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-                <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+              <select value={model} onChange={(e) => handleModelChange(e.target.value)}>
+                {PROVIDERS[provider].models.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
               </select>
             </label>
+            <label>
+              API Key:
+              <input
+                type="password"
+                value={currentApiKey}
+                onChange={(e) => saveApiKey(e.target.value)}
+                placeholder="API Key..."
+              />
+            </label>
+            {provider === 'opencode' && (
+              <label>
+                Base URL:
+                <input
+                  value={baseUrl}
+                  onChange={(e) => {
+                    setBaseUrl(e.target.value);
+                    localStorage.setItem('antigem_base_url', e.target.value);
+                  }}
+                  placeholder="https://api.deepseek.com/v1"
+                />
+              </label>
+            )}
           </div>
         )}
 
@@ -359,7 +473,7 @@ export default function App() {
           <input
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask AntiGem PC..."
+            placeholder={`Ask ${PROVIDERS[provider].label} (${model})...`}
           />
           <button type="submit" disabled={loading}>
             <Send size={16} />
